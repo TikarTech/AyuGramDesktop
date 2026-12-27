@@ -1,167 +1,253 @@
 
-name: Build Telegram for Windows x64
+name: Build AyuGram Desktop (Windows x64)
 
 on:
   workflow_dispatch:
     inputs:
       publish_release:
-        description: "Publish a GitHub Release when this run is started from a version tag"
+        description: "Опубликовать GitHub Release после сборки"
         required: false
-        type: boolean
         default: false
+        type: boolean
+
+  push:
+    branches:
+      - dev
+    tags:
+      - "v*"
 
 permissions:
   contents: write
 
 concurrency:
-  group: telegram-windows-x64-${{ github.ref }}
+  group: ayugram-windows-build-${{ github.ref }}
   cancel-in-progress: false
+
+env:
+  BUILD_ROOT: ${{ github.workspace }}\TBuild
+  SOURCE_DIR: ${{ github.workspace }}\TBuild\tdesktop
 
 jobs:
   build:
+    name: Build Windows x64 Release
     runs-on: windows-2025-vs2026
     timeout-minutes: 360
 
-    env:
-      BUILD_ROOT: ${{ github.workspace }}\TBuild
-      SOURCE_DIR: ${{ github.workspace }}\TBuild\tdesktop
-
     steps:
-      - name: Checkout repository and submodules
+      # --------------------------------------------------
+      # 1. Download source code
+      # --------------------------------------------------
+
+      - name: Checkout AyuGram source
         uses: actions/checkout@v4
         with:
-          submodules: recursive
-          fetch-depth: 1
+          repository: TikarTech/AyuGramDesktop
+          ref: ${{ github.ref }}
           path: TBuild/tdesktop
+          submodules: recursive
+          fetch-depth: 0
 
-      - name: Set up Python 3.10
+      # --------------------------------------------------
+      # 2. Install build environment
+      # --------------------------------------------------
+
+      - name: Setup Python 3.10
         uses: actions/setup-python@v5
         with:
           python-version: "3.10"
+          architecture: "x64"
 
-      - name: Initialize MSVC x64 toolchain
+      - name: Setup MSVC x64
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
           toolset: 14.44
+          sdk: 10.0.26100.0
 
-      - name: Verify build environment
+      - name: Create build directories
         shell: pwsh
         run: |
-          Write-Host "Python:"
-          python --version
+          $ErrorActionPreference = "Stop"
 
-          Write-Host "MSVC:"
-          where.exe cl
+          New-Item -ItemType Directory -Force -Path "$env:BUILD_ROOT\ThirdParty" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$env:BUILD_ROOT\Libraries" | Out-Null
 
-          if ($env:Platform -ne "x64") {
-            throw "MSVC environment is not initialized for x64. Platform=$env:Platform"
-          }
+      # --------------------------------------------------
+      # 3. Cache dependencies
+      # --------------------------------------------------
 
-          if (-not (Test-Path "$env:SOURCE_DIR\Telegram\build\prepare\win.bat")) {
-            throw "AyuGram dependency preparation script was not found."
-          }
-
-      - name: Create dependency directories
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force "$env:BUILD_ROOT\ThirdParty" | Out-Null
-          New-Item -ItemType Directory -Force "$env:BUILD_ROOT\Libraries" | Out-Null
-
-      - name: Restore dependency cache
+      - name: Cache AyuGram dependencies
         uses: actions/cache@v4
         with:
           path: |
-            ${{ github.workspace }}\TBuild\ThirdParty
-            ${{ github.workspace }}\TBuild\Libraries
-          key: ayugram-win64-vs2026-msvc1444-${{ hashFiles('TBuild/tdesktop/Telegram/build/prepare/prepare.py', 'TBuild/tdesktop/Telegram/build/qt_version.py') }}
+            TBuild/ThirdParty
+            TBuild/Libraries
+          key: ayugram-win64-vs2026-msvc1444-${{ hashFiles('TBuild/tdesktop/Telegram/build/prepare/**') }}
           restore-keys: |
             ayugram-win64-vs2026-msvc1444-
+
+      # --------------------------------------------------
+      # 4. Install jom
+      # --------------------------------------------------
+
+      - name: Install jom
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $jomDir = Join-Path $env:RUNNER_TEMP "jom"
+          $archive = Join-Path $env:RUNNER_TEMP "jom.zip"
+
+          New-Item -ItemType Directory -Force -Path $jomDir | Out-Null
+
+          Invoke-WebRequest `
+            -Uri "https://download.qt.io/official_releases/jom/jom_1_1_7.zip" `
+            -OutFile $archive
+
+          $actualHash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          $expectedHash = "4c8af345586a9a08fbfd2f613fcac748226d91a75627aa3581b297dd513046fe"
+
+          if ($actualHash -ne $expectedHash) {
+            throw "jom SHA256 verification failed. Actual: $actualHash"
+          }
+
+          Expand-Archive -Path $archive -DestinationPath $jomDir -Force
+
+          $jomExe = Get-ChildItem -Path $jomDir -Filter "jom.exe" -Recurse |
+            Select-Object -First 1
+
+          if (-not $jomExe) {
+            throw "jom.exe was not found."
+          }
+
+          $jomExe.Directory.FullName |
+            Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+          Write-Host "jom installed: $($jomExe.FullName)"
+
+      # --------------------------------------------------
+      # 5. Prepare dependencies
+      # --------------------------------------------------
 
       - name: Prepare AyuGram dependencies
         shell: pwsh
         working-directory: ${{ github.workspace }}\TBuild
         run: |
+          $ErrorActionPreference = "Stop"
+
+          Write-Host "Build root: $env:BUILD_ROOT"
+          Write-Host "Source directory: $env:SOURCE_DIR"
+
+          if (-not (Test-Path "$env:SOURCE_DIR\Telegram\build\prepare\win.bat")) {
+            throw "AyuGram preparation script was not found."
+          }
+
+          if (-not (Get-Command jom -ErrorAction SilentlyContinue)) {
+            throw "jom is not available in PATH."
+          }
+
           cmd.exe /d /c "call `"$env:SOURCE_DIR\Telegram\build\prepare\win.bat`" silent"
 
           if ($LASTEXITCODE -ne 0) {
             throw "AyuGram dependency preparation failed with exit code $LASTEXITCODE."
           }
 
-      - name: Configure x64 Release build
+      # --------------------------------------------------
+      # 6. Configure CMake
+      # --------------------------------------------------
+
+      - name: Configure AyuGram
         shell: pwsh
         working-directory: ${{ github.workspace }}\TBuild\tdesktop\Telegram
         run: |
-          cmd.exe /d /c "call configure.bat x64 -D TDESKTOP_API_ID=2040 -D TDESKTOP_API_HASH=b18441a1ff607e10a989891a5462e627"
+          $ErrorActionPreference = "Stop"
+
+          cmd.exe /d /c "call `"$env:SOURCE_DIR\Telegram\build\configure.bat`" x64 -D TDESKTOP_API_ID=2040 -D TDESKTOP_API_HASH=b18441a1ff607e10a989891a5462e627"
 
           if ($LASTEXITCODE -ne 0) {
             throw "CMake configuration failed with exit code $LASTEXITCODE."
           }
 
-      - name: Build Telegram
+      # --------------------------------------------------
+      # 7. Build Release
+      # --------------------------------------------------
+
+      - name: Build AyuGram Release
         shell: pwsh
-        working-directory: ${{ github.workspace }}\TBuild\tdesktop\Telegram
+        working-directory: ${{ github.workspace }}\TBuild\tdesktop
         run: |
-          cmake --build ..\out --config Release --target Telegram --parallel 2
+          $ErrorActionPreference = "Stop"
+
+          cmake --build out --config Release --target Telegram --parallel 2
 
           if ($LASTEXITCODE -ne 0) {
-            throw "Telegram Release build failed with exit code $LASTEXITCODE."
+            throw "AyuGram compilation failed with exit code $LASTEXITCODE."
           }
 
-      - name: Package application
-        id: package
+      # --------------------------------------------------
+      # 8. Package application
+      # --------------------------------------------------
+
+      - name: Package AyuGram
         shell: pwsh
         run: |
-          $outDir = "$env:SOURCE_DIR\out"
+          $ErrorActionPreference = "Stop"
 
-          if (-not (Test-Path $outDir)) {
-            throw "Build output directory was not created: $outDir"
+          $releaseDir = Join-Path $env:SOURCE_DIR "out\Release"
+          $exe = Join-Path $releaseDir "AyuGram.exe"
+
+          if (-not (Test-Path $exe)) {
+            throw "AyuGram.exe was not found in the Release directory."
           }
 
-          $exe = Get-ChildItem -Path $outDir -Filter "AyuGram.exe" -File -Recurse |
-            Where-Object { $_.FullName -match '[\\/]Release[\\/]' } |
-            Select-Object -First 1
-
-          if (-not $exe) {
-            Write-Host "Files found in output directory:"
-            Get-ChildItem -Path $outDir -File -Recurse |
-              Select-Object -First 100 FullName
-
-            throw "AyuGram.exe was not found in a Release output directory."
-          }
-
-          $releaseDir = $exe.Directory.FullName
-          $package = "$env:GITHUB_WORKSPACE\Telegram-Windows-x64.zip"
+          $package = Join-Path $env:RUNNER_TEMP "AyuGram-Windows-x64.zip"
 
           if (Test-Path $package) {
             Remove-Item $package -Force
           }
 
-          Compress-Archive -Path "$releaseDir\*" `
+          Compress-Archive `
+            -Path "$releaseDir\*" `
             -DestinationPath $package `
             -CompressionLevel Optimal
 
-          if ((Get-Item $package).Length -lt 1MB) {
-            throw "The generated ZIP is unexpectedly small."
+          if (-not (Test-Path $package)) {
+            throw "ZIP package was not created."
           }
 
-          "package_path=$package" >> $env:GITHUB_OUTPUT
+          $size = (Get-Item $package).Length / 1MB
 
-          Write-Host "Packaged executable: $($exe.FullName)"
-          Write-Host "Package: $package"
+          Write-Host "Package created: $package"
+          Write-Host ("Package size: {0:N2} MB" -f $size)
 
-      - name: Upload build artifact
+          "PACKAGE_PATH=$package" |
+            Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      # --------------------------------------------------
+      # 9. Upload artifact
+      # --------------------------------------------------
+
+      - name: Upload Windows x64 artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Telegram-Windows-x64
-          path: Telegram-Windows-x64.zip
+          name: AyuGram-Windows-x64
+          path: ${{ runner.temp }}/AyuGram-Windows-x64.zip
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
 
+      # --------------------------------------------------
+      # 10. Optional GitHub Release
+      # --------------------------------------------------
+
       - name: Publish GitHub Release
-        if: ${{ inputs.publish_release && startsWith(github.ref, 'refs/tags/') }}
+        if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
         uses: softprops/action-gh-release@v2
         with:
-          files: Telegram-Windows-x64.zip
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('build-{0}', github.run_number) }}
+          target_commitish: ${{ github.sha }}
+          name: AyuGram Windows x64 - ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('Build {0}', github.run_number) }}
           generate_release_notes: true
+          files: |
+            ${{ runner.temp }}/AyuGram-Windows-x64.zip
+          fail_on_unmatched_files: true
