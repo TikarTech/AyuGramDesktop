@@ -92,8 +92,9 @@ jobs:
           path: |
             TBuild/ThirdParty
             TBuild/Libraries
-          key: ayugram-win64-vs2026-msvc1444-${{ hashFiles('TBuild/tdesktop/Telegram/build/prepare/**') }}
+          key: ayugram-win64-vs2026-msvc1444-${{ hashFiles('TBuild/tdesktop/Telegram/build/prepare/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
+            ayugram-win64-vs2026-msvc1444-${{ hashFiles('TBuild/tdesktop/Telegram/build/prepare/**') }}-
             ayugram-win64-vs2026-msvc1444-
 
       # --------------------------------------------------
@@ -156,15 +157,18 @@ jobs:
             throw "jom is not available in PATH."
           }
 
+          # Иначе вложенный Windows PowerShell не находит Get-FileHash
+          Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue
+
           cmd.exe /d /c "call `"$env:SOURCE_DIR\Telegram\build\prepare\win.bat`" silent"
 
           if ($LASTEXITCODE -ne 0) {
             throw "AyuGram dependency preparation failed with exit code $LASTEXITCODE."
           }
 
-      # Кэш сохраняется сразу, даже если сборка дальше упадёт
+      # Кэш сохраняется, даже если подготовка или сборка упадёт
       - name: Save AyuGram dependencies
-        if: steps.deps-cache.outputs.cache-hit != 'true'
+        if: always() && steps.deps-cache.outcome == 'success'
         uses: actions/cache/save@v4
         with:
           path: |
