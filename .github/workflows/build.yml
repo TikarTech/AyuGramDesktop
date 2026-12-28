@@ -1,4 +1,3 @@
-
 name: Build AyuGram Desktop (Windows x64)
 
 on:
@@ -34,6 +33,16 @@ jobs:
     timeout-minutes: 360
 
     steps:
+      - name: Check API secrets
+        shell: pwsh
+        env:
+          TG_API_ID: ${{ secrets.TDESKTOP_API_ID }}
+          TG_API_HASH: ${{ secrets.TDESKTOP_API_HASH }}
+        run: |
+          if (-not $env:TG_API_ID -or -not $env:TG_API_HASH) {
+            throw "Добавь секреты TDESKTOP_API_ID и TDESKTOP_API_HASH в настройках репозитория."
+          }
+
       # --------------------------------------------------
       # 1. Download source code
       # --------------------------------------------------
@@ -76,8 +85,9 @@ jobs:
       # 3. Cache dependencies
       # --------------------------------------------------
 
-      - name: Cache AyuGram dependencies
-        uses: actions/cache@v4
+      - name: Restore AyuGram dependencies
+        id: deps-cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             TBuild/ThirdParty
@@ -152,6 +162,16 @@ jobs:
             throw "AyuGram dependency preparation failed with exit code $LASTEXITCODE."
           }
 
+      # Кэш сохраняется сразу, даже если сборка дальше упадёт
+      - name: Save AyuGram dependencies
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            TBuild/ThirdParty
+            TBuild/Libraries
+          key: ${{ steps.deps-cache.outputs.cache-primary-key }}
+
       # --------------------------------------------------
       # 6. Configure CMake
       # --------------------------------------------------
@@ -159,10 +179,13 @@ jobs:
       - name: Configure AyuGram
         shell: pwsh
         working-directory: ${{ github.workspace }}\TBuild\tdesktop\Telegram
+        env:
+          TG_API_ID: ${{ secrets.TDESKTOP_API_ID }}
+          TG_API_HASH: ${{ secrets.TDESKTOP_API_HASH }}
         run: |
           $ErrorActionPreference = "Stop"
 
-          cmd.exe /d /c "call `"$env:SOURCE_DIR\Telegram\build\configure.bat`" x64 -D TDESKTOP_API_ID=2040 -D TDESKTOP_API_HASH=b18441a1ff607e10a989891a5462e627"
+          cmd.exe /d /c "call `"$env:SOURCE_DIR\Telegram\build\configure.bat`" x64 -D TDESKTOP_API_ID=$env:TG_API_ID -D TDESKTOP_API_HASH=$env:TG_API_HASH"
 
           if ($LASTEXITCODE -ne 0) {
             throw "CMake configuration failed with exit code $LASTEXITCODE."
@@ -206,8 +229,12 @@ jobs:
             Remove-Item $package -Force
           }
 
+          # Отладочные и промежуточные файлы в архив не кладём
+          $files = Get-ChildItem -Path $releaseDir |
+            Where-Object { $_.Extension -notin ".pdb", ".lib", ".exp", ".ilk" }
+
           Compress-Archive `
-            -Path "$releaseDir\*" `
+            -Path $files.FullName `
             -DestinationPath $package `
             -CompressionLevel Optimal
 
