@@ -66,6 +66,26 @@ jobs:
           python-version: "3.10"
           architecture: "x64"
 
+      # breakpad требует atlbase.h, а для 14.44 ATL на раннере не установлен
+      - name: Install ATL for MSVC 14.44
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer"
+          $vsPath = & "$installer\vswhere.exe" -latest -products * -property installationPath
+
+          $process = Start-Process -FilePath "$installer\setup.exe" -Wait -PassThru -ArgumentList `
+            "modify --installPath `"$vsPath`" --add Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL --quiet --norestart"
+
+          if ($process.ExitCode -notin 0, 3010) {
+            throw "Visual Studio Installer failed with exit code $($process.ExitCode)."
+          }
+
+          if (-not (Test-Path "$vsPath\VC\Tools\MSVC\14.44.*\atlmfc\include\atlbase.h")) {
+            throw "atlbase.h for MSVC 14.44 was not found after installation."
+          }
+
       - name: Setup MSVC x64
         uses: ilammy/msvc-dev-cmd@v1
         with:
