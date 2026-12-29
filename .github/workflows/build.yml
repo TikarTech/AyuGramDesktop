@@ -156,6 +156,23 @@ jobs:
 
           Write-Host "jom installed: $($jomExe.FullName)"
 
+      # serde 1.0.229 отозвана на crates.io, а wallet-engine требует ровно её
+      - name: Fix yanked serde in wallet-engine
+        shell: python
+        working-directory: ${{ github.workspace }}\TBuild\tdesktop\Telegram\build\prepare
+        run: |
+          from pathlib import Path
+
+          path = Path("prepare.py")
+          text = path.read_text(encoding="utf-8")
+          line = r"    cargo add --path ..\\wallet-engine" + "\n"
+          fix = '''    python -c "import pathlib; p = pathlib.Path('../wallet-engine/Cargo.toml'); p.write_bytes(p.read_bytes().replace(b'=1.0.229', b'=1.0.230'))"''' + "\n"
+
+          if text.count(line) != 1:
+              raise SystemExit("prepare.py changed: wallet-engine line not found.")
+
+          path.write_text(text.replace(line, fix + line), encoding="utf-8")
+
       # --------------------------------------------------
       # 5. Prepare dependencies
       # --------------------------------------------------
